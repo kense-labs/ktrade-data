@@ -14,6 +14,7 @@ import time;
 import http.client;
 import ktrade_core;
 import .live_providers;
+import .derivatives_providers;
 
 // Formally verified minimum-interval rate-limit gate for public APIs.
 fn rate_limit_allow(now_ms: i64, last_ms: i64, min_interval_ms: i64) -> bool
@@ -557,6 +558,30 @@ fn load_single_symbol_bars(symbol: const u8[:], tf: const u8[:], count: i64, liv
 }
 
 fn load_bars_with_fallback(symbol: const u8[:], tf: const u8[:], count: i64, live: bool, out: kt_model::OHLCV[>..]&, source_out: u8[>..]&) {
+    let bspec = kt_model::parse_basket_expr(symbol);
+    if bspec.valid {
+        var flat: kt_model::OHLCV[>..] = [];
+        var offs: i64[>..] = [];
+        var lens: i64[>..] = [];
+        var wts:  f64[>..] = [];
+        for i in 0..bspec.leg_count {
+            var leg_b: kt_model::OHLCV[>..] = [];
+            var leg_s: u8[>..] = [];
+            load_single_symbol_bars(bspec.legs[i].symbol[..], tf, count, live, leg_b, leg_s);
+            offs.push(flat.len);
+            lens.push(leg_b.len);
+            wts.push(bspec.legs[i].weight);
+            for b in leg_b { flat.push(b); }
+        }
+        kt_model::synthesize_basket_bars(flat[..], offs[..], lens[..], wts[..], out);
+        source_out.clear();
+        if out.len > 0 {
+            source_out.append(if live { "BASKET LIVE" } else { "BASKET DEMO" });
+        } else {
+            source_out.append("UNAVAILABLE");
+        }
+        return;
+    }
     let fspec = kt_model::parse_formula_expr(symbol);
     if fspec.valid {
         var ba: kt_model::OHLCV[>..] = [];
@@ -674,6 +699,42 @@ fn load_treasury_yield_curve(live: bool, out: YieldCurveSnapshot&) {
         pt.label.append(lbls[i]);
         out.points[i] = pt;
     }
+}
+
+// ── 7. Cross-Venue Microstructure Basis & Carry Loader (Binance vs Coinbase vs Perp Funding) ──
+
+fn load_cross_venue_carry(symbol: const u8[:], live: bool, out: kt_analytics::VenueCarryReport&) {
+    let base_sym: const u8[:] = if starts_with(symbol, "ETH") { "ETHUSDT" }
+                                else if starts_with(symbol, "SOL") { "SOLUSDT" }
+                                else { "BTCUSDT" };
+    let cb_sym: const u8[:]   = if base_sym == "ETHUSDT" { "ETH-USD" }
+                                else if base_sym == "SOLUSDT" { "SOL-USD" }
+                                else { "BTC-USD" };
+    let perp_sym: const u8[:] = if base_sym == "ETHUSDT" { "ETH-PERP" }
+                                else if base_sym == "SOLUSDT" { "SOL-PERP" }
+                                else { "BTC-PERP" };
+    if live {
+        var b_bn: kt_model::OHLCV[>..] = []; var b_cb: kt_model::OHLCV[>..] = [];
+        var e1: u8[>..] = []; var e2: u8[>..] = [];
+        let ok_bn = fetch_binance_bars(base_sym, "1h", 5, b_bn, e1);
+        let ok_cb = fetch_coinbase_bars(cb_sym, "1h", b_cb, e2);
+        var dsnap = kt_model::DerivativePoint { .. };
+        var dhist: kt_model::DerivativePoint[>..] = [];
+        var dsrc: u8[>..] = []; var derr: u8[>..] = [];
+        let ok_d = fetch_derivatives_snapshot(perp_sym, dsnap, dhist, dsrc, derr);
+        if ok_bn && b_bn.len > 0 {
+            let bn_px = b_bn[b_bn.len - 1].close;
+            let cb_px = if ok_cb && b_cb.len > 0 { b_cb[b_cb.len - 1].close } else { bn_px };
+            let perp_px = if ok_d && dsnap.mark_price > 0.0 { dsnap.mark_price } else { bn_px * (1.0 + dsnap.basis_bps / 10000.0) };
+            let fr = if ok_d { dsnap.funding_rate } else { 0.0001 };
+            out = kt_analytics::compute_venue_carry(base_sym, bn_px, cb_px, perp_px, fr, "CROSS-VENUE LIVE");
+            return;
+        }
+    }
+    var df: kt_model::OHLCV[>..] = [];
+    generate_fixture_bars(base_sym, "1h", 10, df);
+    let ref_px = if df.len > 0 { df[df.len - 1].close } else { 85000.0 };
+    out = kt_analytics::compute_venue_carry(base_sym, ref_px, ref_px * 1.00045, ref_px * 1.0008, 0.00012, "CROSS-VENUE DEMO");
 }
 
 // Unified plugin/service fetcher: attempts live exchange feed when `live` is true;

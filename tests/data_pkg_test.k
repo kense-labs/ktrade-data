@@ -139,3 +139,37 @@ fn test_p4_deribit_xbrl_and_yield_curve_parsers() {
     assert(yc.valid && yc.count == 3 && yc.regime[..] == "INVERTED");
     assert(abs(yc.spread_long_short_bps - (-40.0)) < 0.01);
 }
+
+fn test_p5_basket_defillama_and_portfolio_import() {
+    // 1. 3-leg Weighted Basket routing inside load_bars_with_fallback
+    var bbars: kt_model::OHLCV[>..] = [];
+    var bsrc: u8[>..] = [];
+    kt_data::load_bars_with_fallback("0.5*NVDA + 0.5*AMD - SPY", "1D", 120, false, bbars, bsrc);
+    assert(bbars.len == 120 && bsrc[..] == "BASKET DEMO" && bbars[0].high >= bbars[0].low);
+
+    // 2. DeFiLlama Stablecoin M2 & Chain TVL JSON parsers
+    let st_j = "{\"peggedAssets\":[{\"symbol\":\"USDT\",\"circulating\":{\"peggedUSD\":140000000000}},{\"symbol\":\"USDC\",\"circulating\":{\"peggedUSD\":60000000000}}]}";
+    var tb: f64 = 0.0; var td: f64 = 0.0; var cd: f64 = 0.0;
+    assert(kt_data::parse_defillama_stablecoins_json(st_j, tb, td, cd));
+    assert(abs(tb - 200.0) < 0.01 && abs(td - 70.0) < 0.01 && abs(cd - 30.0) < 0.01);
+    let ch_j = "[{\"name\":\"Solana\",\"tvl\":12000000000},{\"name\":\"Ethereum\",\"tvl\":64000000000},{\"name\":\"Tron\",\"tvl\":8000000000}]";
+    var tvl_b: f64 = 0.0; var tc: i64 = 0;
+    var tops: kt_data::OnChainChainTvl[5] = [kt_data::OnChainChainTvl { .. }; 5];
+    assert(kt_data::parse_defillama_chains_json(ch_j, tvl_b, tc, tops));
+    assert(tc == 3 && abs(tvl_b - 84.0) < 0.01 && tops[0].name[..] == "Ethereum");
+
+    // 3. Read-Only Holdings Importer (CSV & JSON) + Cross-Venue Carry
+    let csv = "symbol,qty,avg_entry,market_px\nBTCUSDT,0.5,80000,84000\nNVDA,100,120,140\n";
+    var hs: kt_data::ImportedHolding[>..] = [];
+    assert(kt_data::parse_holdings_csv(csv, hs) && hs.len == 2);
+    let tot_v, cw, ew, upnl = kt_data::summarize_imported_holdings(hs[..]);
+    assert(abs(tot_v - 56000.0) < 0.1 && abs(cw - 0.75) < 0.01 && abs(ew - 0.25) < 0.01 && abs(upnl - 4000.0) < 0.1);
+
+    let hj = "{\"holdings\":[{\"symbol\":\"ETHUSDT\",\"qty\":10,\"avgEntry\":2400,\"marketPx\":2500}]}";
+    var hs2: kt_data::ImportedHolding[>..] = [];
+    assert(kt_data::parse_holdings_json(hj, hs2) && hs2.len == 1 && hs2[0].symbol[..] == "ETHUSDT");
+
+    var carry = kt_analytics::VenueCarryReport { .. };
+    kt_data::load_cross_venue_carry("BTCUSDT", false, carry);
+    assert(carry.binance_px > 0.0 && carry.cb_premium_bps > 0.0);
+}
