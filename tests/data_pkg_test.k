@@ -102,3 +102,40 @@ fn test_microstructure_and_multi_asset_parsers() {
     kt_store::export_journal_csv(acc2, csv);
     assert(csv.len > 60);
 }
+
+fn test_p4_deribit_xbrl_and_yield_curve_parsers() {
+    // 1. Deribit Option Instrument & Book Summary JSON parser + Unified Option Surface
+    let exp_ms, st, is_c, ok = kt_data::parse_deribit_instrument_name("BTC-25DEC26-90000-C");
+    assert(ok && exp_ms > 0 && abs(st - 90000.0) < 0.01 && is_c);
+    let _, st2, is_c2, ok2 = kt_data::parse_deribit_instrument_name("ETH-5JUN26-3000-P");
+    assert(ok2 && abs(st2 - 3000.0) < 0.01 && !is_c2);
+
+    let deribit_j = "{\"result\":[{\"instrument_name\":\"BTC-25DEC26-80000-P\",\"underlying_price\":85000.0,\"mark_price\":0.032,\"mark_iv\":62.0,\"open_interest\":420.0},{\"instrument_name\":\"BTC-25DEC26-85000-C\",\"underlying_price\":85000.0,\"mark_price\":0.055,\"mark_iv\":56.0,\"open_interest\":380.0},{\"instrument_name\":\"BTC-25DEC26-90000-C\",\"underlying_price\":85000.0,\"mark_price\":0.030,\"mark_iv\":58.0,\"open_interest\":510.0}]}";
+    var spot_out: f64 = 0.0;
+    var cts: kt_options::OptionContract[>..] = [];
+    assert(kt_data::parse_deribit_book_summary_json(deribit_j, spot_out, cts));
+    assert(abs(spot_out - 85000.0) < 0.1 && cts.len == 3);
+    var surf = kt_options::OptionSurfaceSummary { .. };
+    var osrc: u8[>..] = [];
+    kt_data::load_option_surface("BTCUSDT", 85000.0, 0.56, false, 1790000000000, surf, osrc);
+    assert(osrc[..] == "BSM SYNTHETIC" && surf.rows.len == 11 && surf.max_pain > 0.0);
+
+    // 2. SEC EDGAR XBRL companyfacts parser -> TTM Revenue/NI/FCF/PE/PS/FCF Yield
+    let xbrl_j = "{\"facts\":{\"dei\":{\"EntityCommonStockSharesOutstanding\":{\"units\":{\"shares\":[{\"end\":\"2025-10-26\",\"val\":1000000000,\"form\":\"10-Q\"}]}}},\"us-gaap\":{\"Revenues\":{\"units\":{\"USD\":[{\"end\":\"2025-01-26\",\"val\":10000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q1\"},{\"end\":\"2025-04-27\",\"val\":11000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q2\"},{\"end\":\"2025-07-27\",\"val\":12000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q3\"},{\"end\":\"2025-10-26\",\"val\":13000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q4\"}]}},\"NetIncomeLoss\":{\"units\":{\"USD\":[{\"end\":\"2025-01-26\",\"val\":2000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q1\"},{\"end\":\"2025-04-27\",\"val\":2500000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q2\"},{\"end\":\"2025-07-27\",\"val\":2500000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q3\"},{\"end\":\"2025-10-26\",\"val\":3000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q4\"}]}},\"NetCashProvidedByUsedInOperatingActivities\":{\"units\":{\"USD\":[{\"end\":\"2025-01-26\",\"val\":3000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q1\"},{\"end\":\"2025-04-27\",\"val\":3000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q2\"},{\"end\":\"2025-07-27\",\"val\":3000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q3\"},{\"end\":\"2025-10-26\",\"val\":3000000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q4\"}]}},\"PaymentsToAcquirePropertyPlantAndEquipment\":{\"units\":{\"USD\":[{\"end\":\"2025-01-26\",\"val\":500000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q1\"},{\"end\":\"2025-04-27\",\"val\":500000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q2\"},{\"end\":\"2025-07-27\",\"val\":500000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q3\"},{\"end\":\"2025-10-26\",\"val\":500000000,\"form\":\"10-Q\",\"frame\":\"CY2025Q4\"}]}},\"CashAndCashEquivalentsAtCarryingValue\":{\"units\":{\"USD\":[{\"end\":\"2025-10-26\",\"val\":25000000000,\"form\":\"10-Q\"}]}},\"LongTermDebt\":{\"units\":{\"USD\":[{\"end\":\"2025-10-26\",\"val\":5000000000,\"form\":\"10-Q\"}]}}}}}";
+    var fa = kt_data::FundamentalSnapshot { .. };
+    assert(kt_data::parse_sec_companyfacts_json(xbrl_j, "NVDA", "0001045810", 200.0, fa));
+    assert(fa.valid && fa.quarter_count == 4);
+    assert(abs(fa.ttm_revenue_b - 46.0) < 0.01);
+    assert(abs(fa.ttm_net_inc_b - 10.0) < 0.01);
+    assert(abs(fa.ttm_fcf_b - 10.0) < 0.01);
+    assert(abs(fa.pe_ratio - 20.0) < 0.01);
+    assert(abs(fa.fcf_yield_pct - 5.0) < 0.01);
+    assert(abs(fa.net_cash_b - 20.0) < 0.01);
+
+    // 3. US Treasury Yield Curve Term Structure parser
+    let yc_j = "{\"data\":[{\"record_date\":\"2026-11-30\",\"security_desc\":\"Treasury Bills\",\"avg_interest_rate_amt\":\"4.50\"},{\"record_date\":\"2026-11-30\",\"security_desc\":\"Treasury Notes\",\"avg_interest_rate_amt\":\"3.80\"},{\"record_date\":\"2026-11-30\",\"security_desc\":\"Treasury Bonds\",\"avg_interest_rate_amt\":\"4.10\"}]}";
+    var yc = kt_data::YieldCurveSnapshot { .. };
+    assert(kt_data::parse_treasury_curve_json(yc_j, yc));
+    assert(yc.valid && yc.count == 3 && yc.regime[..] == "INVERTED");
+    assert(abs(yc.spread_long_short_bps - (-40.0)) < 0.01);
+}

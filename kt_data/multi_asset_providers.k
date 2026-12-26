@@ -577,6 +577,105 @@ fn load_bars_with_fallback(symbol: const u8[:], tf: const u8[:], count: i64, liv
     load_single_symbol_bars(symbol, tf, count, live, out, source_out);
 }
 
+// ── 6. US Treasury Yield Curve Term Structure Snapshot (`api.fiscaldata.treasury.gov`) ──
+
+struct YieldCurvePoint {
+    label:    u8[..12] = "",
+    rate_pct: f64 = 0.0,
+}
+
+struct YieldCurveSnapshot {
+    valid:                bool = false,
+    as_of:                u8[..16] = "",
+    source_label:         u8[..24] = "",
+    count:                i64 = 0,
+    points:               YieldCurvePoint[6] = [YieldCurvePoint { .. }; 6],
+    spread_long_short_bps:f64 = 0.0,
+    regime:               u8[..16] = "",
+}
+
+fn parse_treasury_curve_json(raw: const u8[:], out: YieldCurveSnapshot&) -> bool {
+    out = YieldCurveSnapshot { .. };
+    var nodes: json::Node[>..] = [];
+    var decoded: u8[>..] = [];
+    let root, _ = json::parse(raw, nodes, decoded);
+    guard root else { return false; }
+    let data = json::member(root, "data");
+    guard data else { return false; }
+
+    var latest_date: u8[..16] = "";
+    var r_bills: f64 = 0.0;
+    var r_notes: f64 = 0.0;
+    var r_bonds: f64 = 0.0;
+    var r_tips:  f64 = 0.0;
+    var r_frn:   f64 = 0.0;
+    var item = data.first;
+    while item {
+        let rdate, dt_ok = json::as_string(json::member(item, "record_date"));
+        let desc, dok = json::as_string(json::member(item, "security_desc"));
+        let rstr, rok = json::as_string(json::member(item, "avg_interest_rate_amt"));
+        if dt_ok && dok && rok {
+            if latest_date.len == 0 { latest_date.append(rdate[0..min(rdate.len, 16)]); }
+            if rdate == latest_date[..] {
+                let v, vok = parse_f64_span(rstr);
+                if vok && v > 0.0 {
+                    if desc == "Treasury Bills" { r_bills = v; }
+                    else if desc == "Treasury Notes" { r_notes = v; }
+                    else if desc == "Treasury Bonds" { r_bonds = v; }
+                    else if desc == "Treasury Inflation-Protected Securities (TIPS)" { r_tips = v; }
+                    else if desc == "Treasury Floating Rate Note (FRN)" { r_frn = v; }
+                }
+            }
+        }
+        item .= item.next;
+    }
+    if r_bills <= 0.0 && r_notes <= 0.0 && r_bonds <= 0.0 { return false; }
+    out.as_of.append(latest_date[..]);
+    out.source_label.append("US TREASURY LIVE");
+    let lbls: (const u8[:])[5] = ["T-Bills", "FRN", "T-Notes", "T-Bonds", "TIPS"];
+    let vals: f64[5] = [r_bills, r_frn, r_notes, r_bonds, r_tips];
+    var cnt: i64 = 0;
+    for i in 0..5 {
+        if vals[i] > 0.0 && cnt < 6 {
+            var pt = YieldCurvePoint { rate_pct: vals[i], .. };
+            pt.label.append(lbls[i]);
+            out.points[cnt] = pt;
+            cnt += 1;
+        }
+    }
+    out.count = cnt;
+    if r_bills > 0.0 && r_bonds > 0.0 {
+        out.spread_long_short_bps = (r_bonds - r_bills) * 100.0;
+    }
+    if out.spread_long_short_bps < -15.0 { out.regime.append("INVERTED"); }
+    else if out.spread_long_short_bps < 25.0 { out.regime.append("FLAT"); }
+    else { out.regime.append("NORMAL"); }
+    out.valid = cnt > 0;
+    out.valid
+}
+
+fn load_treasury_yield_curve(live: bool, out: YieldCurveSnapshot&) {
+    if live {
+        let url = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates?sort=-record_date&page%5Bsize%5D=30";
+        var body: u8[>..] = [];
+        var err: u8[>..] = [];
+        if http_get_with_ua(url, "KTrade/0.1 (Kense)", body, err) && parse_treasury_curve_json(body[..], out) {
+            return;
+        }
+    }
+    out = YieldCurveSnapshot { valid: true, count: 5, spread_long_short_bps: -32.0, .. };
+    out.as_of.append("2026-11-30");
+    out.source_label.append("TREASURY DEMO");
+    out.regime.append("INVERTED");
+    let lbls: (const u8[:])[5] = ["T-Bills", "FRN", "T-Notes", "T-Bonds", "TIPS"];
+    let vals: f64[5] = [4.48, 4.35, 3.82, 4.16, 1.92];
+    for i in 0..5 {
+        var pt = YieldCurvePoint { rate_pct: vals[i], .. };
+        pt.label.append(lbls[i]);
+        out.points[i] = pt;
+    }
+}
+
 // Unified plugin/service fetcher: attempts live exchange feed when `live` is true;
 // falls back to deterministic demo fixture ONLY when `allow_demo_fallback` is explicitly true.
 fn fetch_bars_unified(
