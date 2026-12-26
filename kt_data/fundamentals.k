@@ -168,10 +168,22 @@ fn extract_xbrl_any(
     want_quarterly: bool,
     out: XbrlPoint[>..]&,
 ) -> bool {
-    if c0.len > 0 && extract_xbrl_concept(scope_node, c0, unit_key, want_quarterly, out) { return true; }
-    if c1.len > 0 && extract_xbrl_concept(scope_node, c1, unit_key, want_quarterly, out) { return true; }
-    if c2.len > 0 && extract_xbrl_concept(scope_node, c2, unit_key, want_quarterly, out) { return true; }
-    false
+    out.clear();
+    let names: (const u8[:])[3] = [c0, c1, c2];
+    var best_ms: i64 = -1;
+    var cand: XbrlPoint[>..] = [];
+    for nm in names {
+        if nm.len == 0 { continue; }
+        if extract_xbrl_concept(scope_node, nm, unit_key, want_quarterly, cand) && cand.len > 0 {
+            let last_ms = cand[cand.len - 1].end_ms;
+            if last_ms > best_ms {
+                best_ms = last_ms;
+                out.clear();
+                for p in cand { out.push(p); }
+            }
+        }
+    }
+    out.len > 0
 }
 
 fn xbrl_latest_val(pts: const XbrlPoint[:]) -> f64 {
