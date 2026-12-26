@@ -1,0 +1,18 @@
+package {
+    name = "ktrade_data"
+    version = "0.1.0"
+    license = "MIT"
+    description = "Pure-K KTrade live market data providers (Binance/Coinbase/Hyperliquid REST + WebSocket) and atomic workspace persistence."
+    edition = "2026"
+}
+
+toolchain { version = ">=0.8.3" }
+
+dependencies {
+    ktrade_core = { git = "kense-labs/ktrade-core" ref = "main" }
+}
+
+dev_dependencies {}
+
+build { entry = "ktrade_data.k" output = "build" }
+test { directory = "tests" }

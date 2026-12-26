@@ -1,0 +1,5 @@
+KLOCK	1
+project	ktrade_data	.	0.1.0	599f0f759e4bd800a5ebe246e328fd06a1a2fe8759789083c815d000716c448e
+git	ktrade_core	https://github.com/kense-labs/ktrade-core	0.1.0	a930aa327b24a255ff6ac831e615f4d6d2ca20dc	b8f58e376e31fee632c5bfe725fc34f6d7db900e6f3bcf4d1ab2902a470c45c0	main
+edge	0	1	run	main
+checksum	3a9c31fd2180f1e2085c898bc29120612d8b462963cb575261377677cba91013
