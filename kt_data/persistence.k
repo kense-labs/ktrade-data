@@ -70,7 +70,7 @@ fn serialize_workspace_json(st: const PersistedState&, drawings: const kt_draw::
     out.append(",\"tf\":");
     json::format_string(out, st.active_timeframe[..]);
     out.append(",\"style\":");
-    format(out, clamp(st.price_style_ord, 0, 9));
+    format(out, clamp(st.price_style_ord, 0, 12));
     out.append(",\"tz\":");
     format(out, clamp(st.tz_idx, 0, 5));
     out.append(",\"session\":");
@@ -171,7 +171,7 @@ fn deserialize_workspace_json(raw: const u8[:], st: PersistedState&, drawings: k
     if !cols_ok || cols < 1 || cols > 4 { return false; }
     next.grid_cols = cols as i32;
     let style, style_ok = json::as_i64(json::member(root, "style"));
-    if !style_ok || style < 0 || style > 9 { return false; }
+    if !style_ok || style < 0 || style > 12 { return false; }
     next.price_style_ord = style as i32;
     let tz, tz_ok = json::as_i64(json::member(root, "tz"));
     if !tz_ok || tz < 0 || tz > 5 { return false; }

@@ -5,6 +5,7 @@
 namespace kt_data;
 
 import std;
+import json;
 import math;
 import time;
 import http.client;
@@ -74,9 +75,9 @@ fn parse_i64_span(s: const u8[:]) -> i64, bool {
 }
 
 fn valid_instrument(symbol: const u8[:]) -> bool {
-    if symbol.len == 0 || symbol.len > 32 || !ascii::is_alnum(symbol[0]) { return false; }
+    if symbol.len == 0 || symbol.len > 32 || (!ascii::is_alnum(symbol[0]) && symbol[0] != '^') { return false; }
     for b in symbol {
-        if !ascii::is_alnum(b) && b != '-' && b != '_' && b != '.' { return false; }
+        if !ascii::is_alnum(b) && b != '-' && b != '_' && b != '.' && b != '^' && b != '=' { return false; }
     }
     true
 }
@@ -134,6 +135,8 @@ fn parse_binance_klines(raw: const u8[:], out: kt_model::OHLCV[>..]&) -> bool {
         i += 1; // enter inner bar array
         var fields_t: i64 = 0;
         var vals: f64[5] = [0.0; 5]; // O, H, L, C, V
+        var trade_cnt: i64 = 0;
+        var taker_buy: f64 = 0.0;
         var fidx: i64 = 0;
         var ok_row = true;
 
@@ -150,6 +153,9 @@ fn parse_binance_klines(raw: const u8[:], out: kt_model::OHLCV[>..]&) -> bool {
                 if fidx >= 1 && fidx <= 5 {
                     let fv, fok = parse_f64_span(raw[tok_start..tok_end]);
                     if fok { vals[fidx - 1] = fv; } else { ok_row = false; }
+                } else if fidx == 9 {
+                    let fv, fok = parse_f64_span(raw[tok_start..tok_end]);
+                    if fok && fv >= 0.0 { taker_buy = fv; }
                 }
             } else {
                 while i < n && raw[i] != ',' && raw[i] != ']' && raw[i] != ' ' { i += 1; }
@@ -160,19 +166,28 @@ fn parse_binance_klines(raw: const u8[:], out: kt_model::OHLCV[>..]&) -> bool {
                 } else if fidx >= 1 && fidx <= 5 {
                     let fv, fok = parse_f64_span(raw[tok_start..tok_end]);
                     if fok { vals[fidx - 1] = fv; } else { ok_row = false; }
+                } else if fidx == 8 {
+                    let iv, iok = parse_i64_span(raw[tok_start..tok_end]);
+                    if iok && iv >= 0 { trade_cnt = iv; }
+                } else if fidx == 9 {
+                    let fv, fok = parse_f64_span(raw[tok_start..tok_end]);
+                    if fok && fv >= 0.0 { taker_buy = fv; }
                 }
             }
             fidx += 1;
         }
         if i < n && raw[i] == ']' { i += 1; }
         if ok_row && fidx >= 6 && fields_t > 0 {
+            let clamped_buy = if taker_buy > vals[4] { vals[4] } else { taker_buy };
             let candle = kt_model::OHLCV {
-                time:   fields_t,
-                open:   vals[0],
-                high:   vals[1],
-                low:    vals[2],
-                close:  vals[3],
-                volume: vals[4],
+                time:          fields_t,
+                open:          vals[0],
+                high:          vals[1],
+                low:           vals[2],
+                close:         vals[3],
+                volume:        vals[4],
+                taker_buy_vol: clamped_buy,
+                trade_count:   trade_cnt,
             };
             if valid_candle(candle) && (out.len == 0 || candle.time > out[out.len - 1].time) {
                 out.push(candle);
@@ -427,53 +442,273 @@ fn fetch_hyperliquid_bars(symbol: const u8[:], tf: const u8[:], count: i64, out:
     parse_hyperliquid_candles(resp_body[..], out)
 }
 
-// The selected venue is part of the instrument identity. An unavailable
-// market must not silently become another pair or synthetic candles.
-fn load_bars_with_fallback(symbol: const u8[:], tf: const u8[:], count: i64, live: bool, out: kt_model::OHLCV[>..]&, source_out: u8[>..]&) {
-    source_out.clear();
-    if !live {
-        generate_fixture_bars(symbol, tf, count, out);
-        source_out.append("DEMO FIXTURE");
-        return;
-    }
-    var err: u8[>..] = [];
-    let info = find_symbol_info(symbol);
-    if info.provider[..] == "coinbase" {
-        if fetch_coinbase_bars(symbol, tf, out, err) {
-            source_out.append("COINBASE LIVE");
-            return;
-        }
-    } else if info.provider[..] == "hyperliquid" || ends_with(symbol, "-PERP") {
-        if fetch_hyperliquid_bars(symbol, tf, count, out, err) {
-            source_out.append("HYPERLIQUID LIVE");
-            return;
-        }
-    } else if info.provider[..] == "binance" && fetch_binance_bars(symbol, tf, count, out, err) {
-        source_out.append("BINANCE LIVE");
-        return;
-    }
+// ── Real L2 Order Book & AggTrade Public Fetchers (Binance Spot/Futures + Hyperliquid) ──
+
+fn parse_binance_level_array(arr: json::Node?, out: kt_orderflow::OrderBookLevel[>..]&) {
     out.clear();
-    source_out.append("UNAVAILABLE");
+    guard arr else { return; }
+    var row = arr.first;
+    while row && out.len < 64 {
+        let p_node = row.first;
+        if p_node {
+            let q_node = p_node.next;
+            if q_node {
+                let ps, pok = json::as_string(p_node);
+                let qs, qok = json::as_string(q_node);
+                if pok && qok {
+                    let px, pxok = parse_f64_span(ps);
+                    let qv, qvok = parse_f64_span(qs);
+                    if pxok && qvok && px > 0.0 && qv >= 0.0 {
+                        out.push(kt_orderflow::OrderBookLevel { price: px, qty: qv, orders: 1 });
+                    }
+                }
+            }
+        }
+        row .= row.next;
+    }
 }
 
-// Unified plugin/service fetcher: attempts live exchange feed when `live` is true;
-// falls back to deterministic demo fixture ONLY when `allow_demo_fallback` is explicitly true.
-fn fetch_bars_unified(
-    symbol: const u8[:],
-    tf: const u8[:],
-    count: i64,
-    live: bool,
-    allow_demo_fallback: bool,
-    out: kt_model::OHLCV[>..]&,
-    source_out: u8[>..]&,
-) -> bool {
-    load_bars_with_fallback(symbol, tf, count, live, out, source_out);
-    if out.len > 0 { return true; }
-    if allow_demo_fallback {
-        kt_data::generate_fixture_bars(symbol, tf, max(10, count), out);
-        source_out.clear();
-        source_out.append("DEMO FALLBACK");
-        return out.len > 0;
+fn parse_binance_depth_json(raw: const u8[:], symbol: const u8[:], ob_out: kt_orderflow::OrderBookL2&) -> bool {
+    var nodes: json::Node[>..] = [];
+    var decoded: u8[>..] = [];
+    let root, _ = json::parse(raw, nodes, decoded);
+    guard root else { return false; }
+    let uid, uok = json::as_i64(json::member(root, "lastUpdateId"));
+    if !uok || uid < 0 { return false; }
+    var bids: kt_orderflow::OrderBookLevel[>..] = [];
+    var asks: kt_orderflow::OrderBookLevel[>..] = [];
+    parse_binance_level_array(json::member(root, "bids"), bids);
+    parse_binance_level_array(json::member(root, "asks"), asks);
+    let ts_ms = time::wall_ns() / 1000000;
+    kt_orderflow::ob_apply_snapshot(ob_out, symbol, uid, ts_ms, bids[..], asks[..])
+}
+
+fn fetch_binance_depth(symbol: const u8[:], limit: i64, ob_out: kt_orderflow::OrderBookL2&, err: u8[>..]&) -> bool {
+    err.clear();
+    if !valid_instrument(symbol) { err.append("invalid symbol"); return false; }
+    let futures = ends_with(symbol, ".P");
+    let ticker = if futures { symbol[..symbol.len - 2] } else { symbol };
+    var url: u8[>..] = [];
+    if futures { url.append("https://fapi.binance.com/fapi/v1/depth?symbol="); }
+    else { url.append("https://data-api.binance.vision/api/v3/depth?symbol="); }
+    url.append(ticker);
+    url.append("&limit=");
+    let lim = if limit <= 20 { 20 } else { 50 };
+    format(url, lim);
+    var body: u8[>..] = [];
+    if !http_fetch("GET", url[..], "", body, err) { return false; }
+    parse_binance_depth_json(body[..], symbol, ob_out)
+}
+
+fn parse_binance_agg_trades_json(raw: const u8[:], out: kt_model::AggTrade[>..]&) -> bool {
+    out.clear();
+    var nodes: json::Node[>..] = [];
+    var decoded: u8[>..] = [];
+    let root, _ = json::parse(raw, nodes, decoded);
+    guard root else { return false; }
+    var item = root.first;
+    while item {
+        let aid, aok = json::as_i64(json::member(item, "a"));
+        let ps, pok = json::as_string(json::member(item, "p"));
+        let qs, qok = json::as_string(json::member(item, "q"));
+        let ts, tok = json::as_i64(json::member(item, "T"));
+        let is_bm, mok = json::as_bool(json::member(item, "m"));
+        if aok && pok && qok && tok && mok {
+            let px, pxok = parse_f64_span(ps);
+            let qv, qvok = parse_f64_span(qs);
+            if pxok && qvok && px > 0.0 && qv > 0.0 && ts > 0 {
+                out.push(kt_model::AggTrade {
+                    time_ms:        ts,
+                    price:          px,
+                    qty:            qv,
+                    is_buyer_maker: is_bm,
+                    trade_id:       aid,
+                });
+            }
+        }
+        item .= item.next;
     }
+    out.len > 0
+}
+
+fn fetch_binance_agg_trades(symbol: const u8[:], limit: i64, out: kt_model::AggTrade[>..]&, err: u8[>..]&) -> bool {
+    out.clear();
+    err.clear();
+    if !valid_instrument(symbol) { err.append("invalid symbol"); return false; }
+    let futures = ends_with(symbol, ".P");
+    let ticker = if futures { symbol[..symbol.len - 2] } else { symbol };
+    var url: u8[>..] = [];
+    if futures { url.append("https://fapi.binance.com/fapi/v1/aggTrades?symbol="); }
+    else { url.append("https://data-api.binance.vision/api/v3/aggTrades?symbol="); }
+    url.append(ticker);
+    url.append("&limit=");
+    format(url, clamp(limit, 10, 500));
+    var body: u8[>..] = [];
+    if !http_fetch("GET", url[..], "", body, err) { return false; }
+    parse_binance_agg_trades_json(body[..], out)
+}
+
+fn parse_hyperliquid_l2_json(raw: const u8[:], symbol: const u8[:], ob_out: kt_orderflow::OrderBookL2&) -> bool {
+    var nodes: json::Node[>..] = [];
+    var decoded: u8[>..] = [];
+    let root, _ = json::parse(raw, nodes, decoded);
+    guard root else { return false; }
+    let ts, tok = json::as_i64(json::member(root, "time"));
+    let levels = json::member(root, "levels");
+    guard levels else { return false; }
+    let bid_arr = levels.first;
+    guard bid_arr else { return false; }
+    let ask_arr = bid_arr.next;
+    guard ask_arr else { return false; }
+
+    var bids: kt_orderflow::OrderBookLevel[>..] = [];
+    var asks: kt_orderflow::OrderBookLevel[>..] = [];
+    var nb = bid_arr.first;
+    while nb && bids.len < 64 {
+        let ps, pok = json::as_string(json::member(nb, "px"));
+        let ss, sok = json::as_string(json::member(nb, "sz"));
+        let oc, ook = json::as_i64(json::member(nb, "n"));
+        if pok && sok {
+            let px, pxok = parse_f64_span(ps);
+            let sz, szok = parse_f64_span(ss);
+            if pxok && szok && px > 0.0 && sz > 0.0 {
+                bids.push(kt_orderflow::OrderBookLevel { price: px, qty: sz, orders: if ook && oc > 0 { oc as i32 } else { 1 } });
+            }
+        }
+        nb .= nb.next;
+    }
+    var na = ask_arr.first;
+    while na && asks.len < 64 {
+        let ps, pok = json::as_string(json::member(na, "px"));
+        let ss, sok = json::as_string(json::member(na, "sz"));
+        let oc, ook = json::as_i64(json::member(na, "n"));
+        if pok && sok {
+            let px, pxok = parse_f64_span(ps);
+            let sz, szok = parse_f64_span(ss);
+            if pxok && szok && px > 0.0 && sz > 0.0 {
+                asks.push(kt_orderflow::OrderBookLevel { price: px, qty: sz, orders: if ook && oc > 0 { oc as i32 } else { 1 } });
+            }
+        }
+        na .= na.next;
+    }
+    let ts_use = if tok && ts > 0 { ts } else { time::wall_ns() / 1000000 };
+    kt_orderflow::ob_apply_snapshot(ob_out, symbol, ts_use, ts_use, bids[..], asks[..])
+}
+
+fn fetch_hyperliquid_l2(symbol: const u8[:], ob_out: kt_orderflow::OrderBookL2&, err: u8[>..]&) -> bool {
+    err.clear();
+    if !valid_instrument(symbol) { err.append("invalid symbol"); return false; }
+    var coin: u8[>..] = [];
+    if ends_with(symbol, "-PERP") { coin.append(symbol[0..(symbol.len - 5)]); }
+    else if ends_with(symbol, "USDT.P") { coin.append(symbol[0..(symbol.len - 6)]); }
+    else if ends_with(symbol, "USDT") { coin.append(symbol[0..(symbol.len - 4)]); }
+    else { coin.append(symbol); }
+
+    var req: u8[>..] = [];
+    req.append("{\"type\":\"l2Book\",\"coin\":\"");
+    req.append(coin[..]);
+    req.append("\"}");
+    var body: u8[>..] = [];
+    if !http_fetch("POST", "https://api.hyperliquid.xyz/info", req[..], body, err) { return false; }
+    parse_hyperliquid_l2_json(body[..], symbol, ob_out)
+}
+
+fn parse_hyperliquid_trades_json(raw: const u8[:], out: kt_model::AggTrade[>..]&) -> bool {
+    out.clear();
+    var nodes: json::Node[>..] = [];
+    var decoded: u8[>..] = [];
+    let root, _ = json::parse(raw, nodes, decoded);
+    guard root else { return false; }
+    var item = root.first;
+    while item {
+        let side, sok = json::as_string(json::member(item, "side"));
+        let ps, pok = json::as_string(json::member(item, "px"));
+        let ss, qok = json::as_string(json::member(item, "sz"));
+        let ts, tok = json::as_i64(json::member(item, "time"));
+        let tid, iok = json::as_i64(json::member(item, "tid"));
+        if sok && pok && qok && tok {
+            let px, pxok = parse_f64_span(ps);
+            let sz, szok = parse_f64_span(ss);
+            if pxok && szok && px > 0.0 && sz > 0.0 && ts > 0 {
+                // Hyperliquid side "B" = aggressive buy (buyer is taker => is_buyer_maker=false); "A" = aggressive sell
+                let is_bm = side != "B";
+                out.push(kt_model::AggTrade {
+                    time_ms:        ts,
+                    price:          px,
+                    qty:            sz,
+                    is_buyer_maker: is_bm,
+                    trade_id:       if iok { tid } else { 0 },
+                });
+            }
+        }
+        item .= item.next;
+    }
+    out.len > 0
+}
+
+fn fetch_hyperliquid_trades(symbol: const u8[:], out: kt_model::AggTrade[>..]&, err: u8[>..]&) -> bool {
+    out.clear();
+    err.clear();
+    if !valid_instrument(symbol) { err.append("invalid symbol"); return false; }
+    var coin: u8[>..] = [];
+    if ends_with(symbol, "-PERP") { coin.append(symbol[0..(symbol.len - 5)]); }
+    else if ends_with(symbol, "USDT.P") { coin.append(symbol[0..(symbol.len - 6)]); }
+    else if ends_with(symbol, "USDT") { coin.append(symbol[0..(symbol.len - 4)]); }
+    else { coin.append(symbol); }
+
+    var req: u8[>..] = [];
+    req.append("{\"type\":\"recentTrades\",\"coin\":\"");
+    req.append(coin[..]);
+    req.append("\"}");
+    var body: u8[>..] = [];
+    if !http_fetch("POST", "https://api.hyperliquid.xyz/info", req[..], body, err) { return false; }
+    parse_hyperliquid_trades_json(body[..], out)
+}
+
+fn fetch_live_orderbook(symbol: const u8[:], ob_out: kt_orderflow::OrderBookL2&, source_out: u8[>..]&, err: u8[>..]&) -> bool {
+    source_out.clear();
+    err.clear();
+    let info = find_symbol_info(symbol);
+    if info.provider[..] == "hyperliquid" || ends_with(symbol, "-PERP") {
+        if fetch_hyperliquid_l2(symbol, ob_out, err) {
+            source_out.append("HYPERLIQUID L2");
+            return true;
+        }
+    } else if info.provider[..] == "binance" {
+        if fetch_binance_depth(symbol, 50, ob_out, err) {
+            source_out.append("BINANCE L2");
+            return true;
+        }
+        // Fallback to Hyperliquid L2 for perps if Binance Futures is geo-restricted
+        if ends_with(symbol, ".P") && fetch_hyperliquid_l2(symbol, ob_out, err) {
+            source_out.append("HYPERLIQUID L2");
+            return true;
+        }
+    }
+    source_out.append("UNAVAILABLE");
+    false
+}
+
+fn fetch_live_trades(symbol: const u8[:], out: kt_model::AggTrade[>..]&, source_out: u8[>..]&, err: u8[>..]&) -> bool {
+    out.clear();
+    source_out.clear();
+    err.clear();
+    let info = find_symbol_info(symbol);
+    if info.provider[..] == "hyperliquid" || ends_with(symbol, "-PERP") {
+        if fetch_hyperliquid_trades(symbol, out, err) {
+            source_out.append("HYPERLIQUID TAPE");
+            return true;
+        }
+    } else if info.provider[..] == "binance" {
+        if fetch_binance_agg_trades(symbol, 200, out, err) {
+            source_out.append("BINANCE TAPE");
+            return true;
+        }
+        if ends_with(symbol, ".P") && fetch_hyperliquid_trades(symbol, out, err) {
+            source_out.append("HYPERLIQUID TAPE");
+            return true;
+        }
+    }
+    source_out.append("UNAVAILABLE");
     false
 }

@@ -17,3 +17,65 @@ fn test_unified_fetch_and_persistence() {
     assert(kt_store::deserialize_workspace_json(js[..], st2, ds2));
     assert(st2.active_symbol[..] == "BTCUSDT");
 }
+
+fn test_microstructure_and_multi_asset_parsers() {
+    // 1. Binance kline taker_buy_vol + trade_count parsing
+    let bk = "[[1700000000000,\"100.0\",\"105.0\",\"99.0\",\"104.0\",\"500.0\",1700003599999,\"51000.0\",1234,\"340.0\",\"34680.0\",\"0\"]]";
+    var kbars: kt_model::OHLCV[>..] = [];
+    assert(kt_data::parse_binance_klines(bk, kbars));
+    assert(kbars.len == 1 && kbars[0].trade_count == 1234 && abs(kbars[0].taker_buy_vol - 340.0) < 1e-9);
+
+    // 2. Binance L2 Depth + WS Diff + AggTrades
+    let bd = "{\"lastUpdateId\":500,\"bids\":[[\"100.00\",\"12.5\"],[\"99.50\",\"4.0\"]],\"asks\":[[\"100.50\",\"3.0\"],[\"101.00\",\"8.0\"]]}";
+    var ob = kt_orderflow::OrderBookL2 { .. };
+    assert(kt_data::parse_binance_depth_json(bd, "BTCUSDT", ob));
+    assert(ob.synced && ob.bid_count == 2 && ob.ask_count == 2 && kt_orderflow::ob_best_bid(ob) == 100.0);
+
+    let ws_diff = "{\"stream\":\"btcusdt@depth@100ms\",\"data\":{\"e\":\"depthUpdate\",\"E\":1700000001000,\"s\":\"BTCUSDT\",\"U\":501,\"u\":502,\"b\":[[\"100.25\",\"6.0\"]],\"a\":[[\"100.50\",\"0.0\"]]}}";
+    var fu: i64 = 0; var lu: i64 = 0; var ts: i64 = 0;
+    var bdiff: kt_orderflow::OrderBookLevel[>..] = [];
+    var adiff: kt_orderflow::OrderBookLevel[>..] = [];
+    assert(kt_data::parse_binance_ws_depth_diff(ws_diff, fu, lu, ts, bdiff, adiff));
+    assert(fu == 501 && lu == 502 && kt_orderflow::ob_apply_diff(ob, fu, lu, ts, bdiff[..], adiff[..]));
+    assert(kt_orderflow::ob_best_bid(ob) == 100.25 && kt_orderflow::ob_best_ask(ob) == 101.0);
+
+    let ws_tr = "{\"stream\":\"btcusdt@aggTrade\",\"data\":{\"e\":\"aggTrade\",\"a\":99,\"p\":\"100.25\",\"q\":\"1.75\",\"T\":1700000002000,\"m\":false}}";
+    var tr = kt_model::AggTrade { .. };
+    assert(kt_data::parse_binance_ws_agg_trade(ws_tr, tr));
+    assert(tr.trade_id == 99 && !tr.is_buyer_maker && abs(tr.qty - 1.75) < 1e-9);
+
+    // 3. Hyperliquid L2, Trades, Funding & MetaAssetCtx
+    let hl_l2 = "{\"coin\":\"BTC\",\"time\":1700000000000,\"levels\":[[{\"px\":\"49398.0\",\"sz\":\"4.5\",\"n\":10}],[{\"px\":\"49399.0\",\"sz\":\"2.0\",\"n\":5}]]}";
+    var hob = kt_orderflow::OrderBookL2 { .. };
+    assert(kt_data::parse_hyperliquid_l2_json(hl_l2, "BTC-PERP", hob));
+    assert(hob.synced && kt_orderflow::ob_best_bid(hob) == 49398.0 && kt_orderflow::ob_best_ask(hob) == 49399.0);
+
+    let hl_ctx = "[{\"universe\":[{\"name\":\"BTC\"},{\"name\":\"ETH\"}]},[{\"funding\":\"0.0000125\",\"openInterest\":\"14500.5\",\"oraclePx\":\"50000.0\",\"markPx\":\"50010.0\",\"premium\":\"0.0002\"},{\"funding\":\"0.00001\",\"openInterest\":\"90000\",\"oraclePx\":\"2500\",\"markPx\":\"2501\",\"premium\":\"0.0004\"}]]";
+    var snap = kt_model::DerivativePoint { .. };
+    assert(kt_data::parse_hyperliquid_meta_ctx_json(hl_ctx, "BTC", snap));
+    assert(abs(snap.open_interest - 14500.5) < 1e-6 && abs(snap.basis_bps - 2.0) < 1e-6);
+
+    // 4. Yahoo Finance v8 Equities JSON
+    let yj = "{\"chart\":{\"result\":[{\"timestamp\":[1700000000,1700086400],\"indicators\":{\"quote\":[{\"open\":[140.0,141.0],\"high\":[143.0,145.0],\"low\":[139.0,140.5],\"close\":[141.5,144.2],\"volume\":[1000000,1200000]}]}}]}}";
+    var ybars: kt_model::OHLCV[>..] = [];
+    assert(kt_data::parse_yahoo_chart_json(yj, ybars));
+    assert(ybars.len == 2 && abs(ybars[1].close - 144.2) < 1e-9);
+
+    // 5. FRED Macro CSV
+    let fcsv = "observation_date,DGS10\n2026-12-18,4.98\n2026-12-19,.\n2026-12-21,5.02\n";
+    var fbars: kt_model::OHLCV[>..] = [];
+    assert(kt_data::parse_fred_csv(fcsv, 100, fbars));
+    assert(fbars.len == 2 && abs(fbars[1].close - 5.02) < 1e-9);
+
+    // 6. Frankfurter FX JSON
+    let fxj = "{\"amount\":1.0,\"base\":\"EUR\",\"rates\":{\"2026-12-23\":{\"USD\":1.069},\"2026-12-24\":{\"USD\":1.072}}}";
+    var fxbars: kt_model::OHLCV[>..] = [];
+    assert(kt_data::parse_frankfurter_series_json(fxj, "USD", false, fxbars));
+    assert(fxbars.len == 2 && abs(fxbars[1].close - 1.072) < 1e-9);
+
+    // 7. SEC EDGAR Filings -> TimelineMark
+    let sec = "{\"filings\":{\"recent\":{\"form\":[\"10-Q\",\"4\",\"10-K\"],\"filingDate\":[\"2026-11-20\",\"2026-11-10\",\"2026-02-26\"],\"primaryDocDescription\":[\"Q3 10-Q\",\"Form 4\",\"FY26 10-K\"]}}}";
+    var marks: kt_model::TimelineMark[>..] = [];
+    assert(kt_data::parse_sec_submissions_json(sec, 10, marks));
+    assert(marks.len == 2 && marks[0].label[..] == "10-Q" && marks[1].label[..] == "10-K");
+}
