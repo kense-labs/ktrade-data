@@ -514,7 +514,7 @@ fn fetch_sec_edgar_filings(ticker: const u8[:], max_marks: i64, out: kt_model::T
 // ── 5. Unified Multi-Asset Bar Router ──
 // The selected venue is part of the instrument identity. An unavailable
 // market must not silently become another pair or synthetic candles.
-fn load_bars_with_fallback(symbol: const u8[:], tf: const u8[:], count: i64, live: bool, out: kt_model::OHLCV[>..]&, source_out: u8[>..]&) {
+fn load_single_symbol_bars(symbol: const u8[:], tf: const u8[:], count: i64, live: bool, out: kt_model::OHLCV[>..]&, source_out: u8[>..]&) {
     source_out.clear();
     if !live {
         generate_fixture_bars(symbol, tf, count, out);
@@ -554,6 +554,27 @@ fn load_bars_with_fallback(symbol: const u8[:], tf: const u8[:], count: i64, liv
     }
     out.clear();
     source_out.append("UNAVAILABLE");
+}
+
+fn load_bars_with_fallback(symbol: const u8[:], tf: const u8[:], count: i64, live: bool, out: kt_model::OHLCV[>..]&, source_out: u8[>..]&) {
+    let fspec = kt_model::parse_formula_expr(symbol);
+    if fspec.valid {
+        var ba: kt_model::OHLCV[>..] = [];
+        var bb: kt_model::OHLCV[>..] = [];
+        var sa: u8[>..] = [];
+        var sb: u8[>..] = [];
+        load_single_symbol_bars(fspec.lhs[..], tf, count, live, ba, sa);
+        load_single_symbol_bars(fspec.rhs[..], tf, count, live, bb, sb);
+        kt_model::synthesize_formula_bars(ba[..], bb[..], fspec.op, out);
+        source_out.clear();
+        if out.len > 0 {
+            source_out.append(if live { "FORMULA LIVE" } else { "FORMULA DEMO" });
+        } else {
+            source_out.append("UNAVAILABLE");
+        }
+        return;
+    }
+    load_single_symbol_bars(symbol, tf, count, live, out, source_out);
 }
 
 // Unified plugin/service fetcher: attempts live exchange feed when `live` is true;

@@ -78,4 +78,27 @@ fn test_microstructure_and_multi_asset_parsers() {
     var marks: kt_model::TimelineMark[>..] = [];
     assert(kt_data::parse_sec_submissions_json(sec, 10, marks));
     assert(marks.len == 2 && marks[0].label[..] == "10-Q" && marks[1].label[..] == "10-K");
+
+    // 8. P3 Formula Spread Chart routing + Atomic Paper Journal round-trip & CSV export
+    var fsp: kt_model::OHLCV[>..] = [];
+    var fsrc: u8[>..] = [];
+    assert(kt_data::fetch_bars_unified("ETHUSDT/BTCUSDT", "1h", 120, false, true, fsp, fsrc));
+    assert(fsp.len == 120 && fsrc[..] == "FORMULA DEMO" && fsp[0].close > 0.0);
+
+    var acc = kt_exec::PaperAccount { .. };
+    kt_exec::oms_reset_account(acc, 10000.0);
+    let oid = kt_exec::oms_submit_bracket_sized(acc, "BTCUSDT", "1h", true, 100.0, 98.0, 104.0, 5, 1700000000000);
+    assert(oid > 0);
+    let tp_bar = kt_model::OHLCV { time: 1700003600000, open: 100.5, high: 105.0, low: 99.5, close: 104.5, volume: 200.0, .. };
+    kt_exec::oms_step_bar(acc, "BTCUSDT", "1h", tp_bar, 6, false, 6);
+    assert(acc.journal.len == 1);
+
+    let jpath = "/tmp/ktrade_p3_journal_test.json";
+    assert(kt_store::save_paper_account_atomic(jpath, acc));
+    var acc2 = kt_exec::PaperAccount { .. };
+    assert(kt_store::load_paper_account_file(jpath, acc2));
+    assert(acc2.cash_cents == acc.cash_cents && acc2.journal.len == 1 && acc2.journal[0].symbol[..] == "BTCUSDT");
+    var csv: u8[>..] = [];
+    kt_store::export_journal_csv(acc2, csv);
+    assert(csv.len > 60);
 }
